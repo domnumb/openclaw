@@ -1,7 +1,40 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+(`CLAUDE.md` is a symlink to `AGENTS.md`; edit `AGENTS.md` and keep the symlink.)
+
 # Repository Guidelines
 
 - Repo: https://github.com/openclaw/openclaw
 - GitHub issues/comments/PR comments: use literal multiline strings or `-F - <<'EOF'` (or $'...') for real newlines; never embed "\\n".
+
+## What This Is
+
+OpenClaw is a single-user, self-hosted **personal AI assistant** (npm package `openclaw`, "Multi-channel AI gateway with extensible messaging integrations"). It answers on the messaging channels you already use (WhatsApp, Telegram, Slack, Discord, Google Chat, Signal, iMessage, Microsoft Teams, WebChat, plus extension channels), can speak/listen on macOS/iOS/Android, and renders a live Canvas. The TypeScript/ESM CLI + Gateway is the control plane; native apps under `apps/` are clients. The binary entry is `openclaw.mjs` → `dist/` (built) and `scripts/run-node.mjs` (dev). Runtime baseline: Node 22+ (Bun paths must keep working too).
+
+## Architecture Overview (big picture)
+
+The system is a layered pipeline. Understanding the flow from inbound message to agent reply requires touching several of these layers:
+
+- **CLI layer** (`src/entry.ts`, `src/index.ts`, `src/cli/`): `src/entry.ts` is the bootstrap (compile cache, warning filter, respawn). `src/cli/run-main.ts` builds the Commander program and lazily registers commands; command implementations live in `src/commands/*` and sub-CLIs in `src/cli/program/*`. Plugin-contributed CLI commands are merged in at parse time.
+- **Dependency injection**: `createDefaultDeps()` (`src/cli/deps.ts`) returns a `CliDeps` of per-channel outbound `sendMessage*` functions, each a **lazy dynamic import** (avoids circular deps + heavy startup, and lets tests substitute mocks). `createOutboundSendDeps()` adapts these for `src/infra/outbound/deliver.ts`. This DI object is threaded through the CLI and gateway — extend it rather than importing channel send functions directly.
+- **Gateway layer** (`src/gateway/`): the long-running control plane. `server.impl.ts` boots it — HTTP+WebSocket server (default port 18789), config load, channel managers, cron (`src/cron/`), hooks (`src/gateway/hooks.ts`), and the embedded agent runtime. RPC methods exposed to web/mobile/native clients live in `src/gateway/server-methods/*` (e.g. `chat.ts`, `sessions.ts`). The wire protocol is generated — see `pnpm protocol:gen` / `protocol:gen:swift` and `protocol:check`.
+- **Channel layer** (`src/channels/`, plus per-channel dirs `src/telegram` `src/discord` `src/slack` `src/signal` `src/imessage` `src/web` (WhatsApp web) `src/line`, and extension channels under `extensions/*`): channels implement a common `ChannelPlugin` contract (auth/config/messaging/outbound/status/threading adapters). Shared cross-channel concerns — routing, allowlists, pairing, command gating, onboarding — live in `src/channels/` and `src/routing/`. **When changing shared channel logic, account for every built-in AND extension channel.**
+- **Routing** (`src/routing/`): `resolve-route.ts` maps an inbound message to an agent + session key; `session-key.ts`/`bindings.ts` define how channel+recipient become a stable session identity.
+- **Agent / Pi runtime** (`src/agents/`, `src/node-host/`): the assistant is built on the embedded Pi engine (`@mariozechner/pi-agent-core` / `pi-ai` / `pi-coding-agent` / `pi-tui`). `src/agents/` holds tool adapters (`bash-tools.*`, apply-patch), agent scope/paths (`agent-scope.ts`, `agent-paths.ts`), and auth-profile rotation/failover (`src/agents/auth-profiles/`). Sessions persist under `~/.openclaw/sessions/` (and Pi session logs under `~/.openclaw/agents/<agentId>/sessions/*.jsonl`).
+- **Provider / model layer** (`src/providers/`, model selection/auth in `src/infra` + `src/agents/auth-profiles`): resolves models and auth profiles (Anthropic/OpenAI OAuth, API keys, Copilot, Bedrock, Ollama, Qwen, etc.) with rotation and fallback.
+- **Plugin SDK** (`src/plugin-sdk/`, published as `openclaw/plugin-sdk`): the public surface extensions compile against — channel plugin types, agent tool factories, config-path/file-lock/onboarding helpers. Runtime resolves `openclaw/plugin-sdk` via a jiti alias, which is why extensions put `openclaw` in `devDependencies`/`peerDependencies`, never `dependencies`.
+- **Other runtime subsystems**: `src/media` + `src/media-understanding` (attachment pipeline), `src/canvas-host` (live Canvas / A2UI; bundle hash auto-generated, see `pnpm canvas:a2ui:bundle`), `src/tts`/voice, `src/memory`, `src/security`, `src/hooks` (lifecycle event handlers, bundled under `src/hooks/bundled/*`), `src/terminal` (tables/palette/progress for TTY UI).
+
+## Repo Layout (top level)
+
+- `src/` — the CLI + gateway + agent runtime (see above).
+- `extensions/*` — workspace packages; channel plugins and other plugins (msteams, matrix, zalo, voice-call, memory backends, …). Keep plugin-only deps in the extension `package.json`.
+- `skills/*` — bundled agent skills/integrations.
+- `apps/` — native clients: `android/` (Gradle), `ios/` + `macos/` (Xcode/SwiftUI, generated via `xcodegen`), `shared/OpenClawKit` (shared Swift).
+- `ui/` — web control UI (separate build via `scripts/ui.js`, own vitest config).
+- `packages/`, `harness/`, `vendor/`, `patches/` — workspace libs, CI smoke harness, vendored code, pnpm patches.
+- `docs/` — Mintlify docs (see Docs Linking section); `scripts/` — build/test/release tooling.
 
 ## Project Structure & Module Organization
 
@@ -86,6 +119,8 @@
 - Framework: Vitest with V8 coverage thresholds (70% lines/branches/functions/statements).
 - Naming: match source names with `*.test.ts`; e2e in `*.e2e.test.ts`.
 - Run `pnpm test` (or `pnpm test:coverage`) before pushing when you touch logic.
+- `pnpm test` runs `scripts/test-parallel.mjs` (splits across the vitest projects). Test projects are split by config: `vitest.unit.config.ts` (default `pnpm test:fast`), `vitest.gateway.config.ts`, `vitest.kernel.config.ts`, `vitest.extensions.config.ts`, `vitest.e2e.config.ts` (`pnpm test:e2e`), `vitest.live.config.ts` (`pnpm test:live`). UI tests: `pnpm test:ui`.
+- Run a single file/test by invoking vitest with the matching config, e.g. `pnpm exec vitest run --config vitest.unit.config.ts src/routing/resolve-route.test.ts` (add `-t "<name>"` to filter by test name, drop `run` to watch). Use the `gateway`/`e2e` config for those suites.
 - Do not set test workers above 16; tried already.
 - Live tests (real keys): `CLAWDBOT_LIVE_TEST=1 pnpm test:live` (OpenClaw-only) or `LIVE=1 pnpm test:live` (includes provider live tests). Docker: `pnpm test:docker:live-models`, `pnpm test:docker:live-gateway`. Onboarding Docker E2E: `pnpm test:docker:onboard`.
 - Full kit + what’s covered: `docs/testing.md`.
